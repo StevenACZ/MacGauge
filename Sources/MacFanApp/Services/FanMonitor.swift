@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import MacFanCore
 
@@ -6,6 +7,8 @@ struct FanSnapshot: Sendable {
     var chip = SystemInfo.chipName
     var thermalState = SystemInfo.thermalState
     var temperatureCelsius: Double?
+    /// The unsmoothed reading that decides a fan stop, as judged by the helper.
+    var stopTemperatureCelsius: Double?
     var fans: [FanInfo] = []
     var error: String?
     var updatedAt: Date?
@@ -19,6 +22,10 @@ struct FanSnapshot: Sendable {
 @MainActor
 final class FanMonitor: ObservableObject {
     @Published private(set) var snapshot = FanSnapshot()
+    /// Fires for a poll that changed nothing, so time-based rules still advance.
+    let steadyPoll = PassthroughSubject<Void, Never>()
+    /// Reading every chip sensor is only worth it when a fan stop is possible.
+    var readsStopTemperature = false
 
     private var refreshIntervalNanoseconds: UInt64 = FanMonitor.nanoseconds(forInterval: 1)
     private var pollTask: Task<Void, Never>?
@@ -73,8 +80,9 @@ final class FanMonitor: ObservableObject {
         let runID = UUID()
         refreshRunID = runID
 
-        let task = Task { [weak self, pool, readQueue] in
-            let rawSnapshot = await Self.readSnapshotAsync(pool: pool, queue: readQueue)
+        let task = Task { [weak self, pool, readQueue, readsStopTemperature] in
+            let rawSnapshot = await Self.readSnapshotAsync(
+                pool: pool, queue: readQueue, readsStopTemperature: readsStopTemperature)
             guard let self else { return rawSnapshot }
             guard !Task.isCancelled, self.refreshRunID == runID else {
                 return self.snapshot
@@ -91,29 +99,38 @@ final class FanMonitor: ObservableObject {
         return await task.value
     }
 
-    private func publish(_ nextSnapshot: FanSnapshot) {
-        guard snapshot.isMeaningfullyDifferent(from: nextSnapshot) else { return }
+    func publish(_ nextSnapshot: FanSnapshot) {
+        guard snapshot.isMeaningfullyDifferent(from: nextSnapshot) else {
+            steadyPoll.send()
+            return
+        }
         snapshot = nextSnapshot
     }
 
-    nonisolated private static func readSnapshotAsync(pool: SMCPool, queue: DispatchQueue) async -> FanSnapshot {
+    nonisolated private static func readSnapshotAsync(
+        pool: SMCPool, queue: DispatchQueue, readsStopTemperature: Bool
+    ) async -> FanSnapshot {
         await withCheckedContinuation { (continuation: CheckedContinuation<FanSnapshot, Never>) in
             queue.async {
-                continuation.resume(returning: Self.readSnapshot(using: pool))
+                continuation.resume(returning: Self.readSnapshot(using: pool, readsStopTemperature: readsStopTemperature))
             }
         }
     }
 
-    nonisolated private static func readSnapshot(using pool: SMCPool) -> FanSnapshot {
+    nonisolated private static func readSnapshot(using pool: SMCPool, readsStopTemperature: Bool) -> FanSnapshot {
         do {
             return try pool.withClient { smc, temperatureReader in
                 let fanController = FanController(smc: smc)
                 let fans = try fanController.allFans()
+                let stopTemperature =
+                    readsStopTemperature && FanStopPolicy.supported(by: fans)
+                    ? FanStopSensors.temperature(from: try temperatureReader.readings(includeAll: true)) : nil
                 return FanSnapshot(
                     model: SystemInfo.hardwareModel,
                     chip: SystemInfo.chipName,
                     thermalState: SystemInfo.thermalState,
                     temperatureCelsius: try temperatureReader.representativeTemperature(),
+                    stopTemperatureCelsius: stopTemperature,
                     fans: fans,
                     error: nil,
                     updatedAt: Date()
@@ -137,7 +154,11 @@ extension FanSnapshot {
             || thermalState != other.thermalState
             || fanCount != other.fanCount
             || error != other.error
+            || FanStopPolicy.cool(temperature: stopTemperatureCelsius, thermalState: thermalState)
+                != FanStopPolicy.cool(temperature: other.stopTemperatureCelsius, thermalState: other.thermalState)
+            || FanStopPolicy.supported(by: fans) != FanStopPolicy.supported(by: other.fans)
             || valueChanged(temperatureCelsius, other.temperatureCelsius, tolerance: 0.2)
+            || valueChanged(stopTemperatureCelsius, other.stopTemperatureCelsius, tolerance: 0.2)
             || zip(fans, other.fans).contains { fanChanged($0, $1) }
     }
 

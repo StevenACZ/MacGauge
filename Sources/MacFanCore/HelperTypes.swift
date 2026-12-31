@@ -3,6 +3,8 @@ import Foundation
 public enum HelperAction: String, Codable, Sendable {
     case ping
     case setPercent
+    case guardedStop
+    case renewGuardedStop
     case automatic
     case removeLegacyHelper
     case shutdown
@@ -55,7 +57,7 @@ public struct HelperFanResult: Codable, Sendable {
 }
 
 public struct HelperResponse: Codable, Sendable {
-    public static let currentProtocolVersion = 5
+    public static let currentProtocolVersion = 6
 
     public var id: String
     public var ok: Bool
@@ -68,6 +70,8 @@ public struct HelperResponse: Codable, Sendable {
     public var contested: Bool?
     /// Per-fan write results; the flat fields above mirror the first fan.
     public var fans: [HelperFanResult]?
+    /// Why a fan stop was refused or ended; nil for every other failure.
+    public var stopRefusal: FanStopRefusal?
 
     public init(
         id: String,
@@ -79,7 +83,8 @@ public struct HelperResponse: Codable, Sendable {
         actualRPM: Double? = nil,
         mode: Int? = nil,
         contested: Bool? = nil,
-        fans: [HelperFanResult]? = nil
+        fans: [HelperFanResult]? = nil,
+        stopRefusal: FanStopRefusal? = nil
     ) {
         self.id = id
         self.ok = ok
@@ -91,5 +96,6 @@ public struct HelperResponse: Codable, Sendable {
         self.mode = mode
         self.contested = contested
         self.fans = fans
+        self.stopRefusal = stopRefusal
     }
 }

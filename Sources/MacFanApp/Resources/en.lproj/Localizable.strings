@@ -126,7 +126,7 @@
 "settings.safety.ranges.title" = "Extreme Ranges";
 "settings.safety.unlock_ranges" = "Unlock extreme ranges";
 "settings.safety.ranges.locked_caption" = "Manual control stays inside a safe band to protect the fans.";
-"settings.safety.ranges.unlocked_caption" = "Allows 0% (fan stopped) and sustained 100%. Use with care.";
+"settings.safety.ranges.unlocked_caption" = "Allows guarded 0 RPM on supported Macs and sustained 100%. Use with care.";
 "settings.safety.ranges.current" = "Current manual range";
 "settings.safety.restore.title" = "Return Control to macOS";
 "settings.safety.restore.caption" = "Hands the fans back to automatic system control immediately, as if MacGauge were not running.";
@@ -314,3 +314,14 @@
 "about.update_retry" = "Try again";
 "about.update_check" = "Check for updates";
 "about.update_up_to_date" = "You're up to date";
+
+"schedule.daily" = "Daily schedule";
+"schedule.hint" = "Each mode starts at its local time while MacGauge is open. Choosing a mode or Auto turns the schedule off.";
+"schedule.conflict" = "Schedule off. Choose two different start times.";
+"curve.set_zero" = "Set point to 0 RPM";
+"curve.stop_locked" = "To use 0 RPM, unlock extreme ranges in Safety.";
+"curve.stop_unsupported" = "0 RPM requires every fan to report a minimum of zero and valid readings.";
+"curve.stop_hint" = "0 RPM requires cool sensors below %d°C. macOS takes over if cooling is needed.";
+"curve.stop_protected" = "0 RPM is paused. macOS controls the fans until it is safe to stop them again.";
+"curve.stop_waiting" = "The fans keep turning until it is a little cooler, so they do not stop and start repeatedly.";
+"curve.stop_declined" = "The fan stop was declined. Check fan speed and automatic control.";

@@ -37,6 +37,9 @@ struct MenuBarPopoverView: View {
                     )
                     .transition(bannerTransition)
                 }
+                if model.stopDeclined || model.stopProtected {
+                    StatusBanner(severity: .info, icon: "thermometer.medium", message: model.stopNotice)
+                }
                 modeContent
                     .frame(maxWidth: .infinity, alignment: .topLeading)
             }
@@ -122,7 +125,7 @@ struct MenuBarPopoverView: View {
 
     private var controlBar: some View {
         HStack(spacing: 12) {
-            Picker("popover.mode".localized, selection: $settings.controlMode) {
+            Picker("popover.mode".localized, selection: Binding(get: { settings.controlMode }, set: model.selectMode)) {
                 ForEach(FanControlMode.allCases) { mode in
                     Text(mode.label).tag(mode)
                 }
@@ -134,6 +137,11 @@ struct MenuBarPopoverView: View {
 
             Spacer(minLength: 0)
 
+            if settings.fanSchedule.enabled {
+                Image(systemName: "clock")
+                    .help("schedule.hint".localized)
+                    .accessibilityLabel("schedule.daily".localized)
+            }
             if settings.controlMode == .manual {
                 Button {
                     model.restoreAutomatic()
@@ -199,12 +207,10 @@ struct MenuBarPopoverView: View {
                 Text("popover.curve_target".localized)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text(
-                    "\(model.effectiveCurveTargetPercent.map(AppFormatters.percent) ?? "--") / \(AppFormatters.approximateRPM(model.curveTargetRPM))"
-                )
-                .monospacedDigit()
-                .contentTransition(.numericText())
-                .animation(Theme.Anim.value, value: model.effectiveCurveTargetPercent)
+                Text(model.curveTargetLabel)
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .animation(Theme.Anim.value, value: model.effectiveCurveTargetPercent)
             }
             .font(.callout)
 
