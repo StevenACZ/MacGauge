@@ -126,7 +126,7 @@
 "settings.safety.ranges.title" = "Rangos extremos";
 "settings.safety.unlock_ranges" = "Desbloquear rangos extremos";
 "settings.safety.ranges.locked_caption" = "El control manual se mantiene en una banda segura para proteger los ventiladores.";
-"settings.safety.ranges.unlocked_caption" = "Permite 0% (ventilador detenido) y 100% sostenido. Úsalo con cuidado.";
+"settings.safety.ranges.unlocked_caption" = "Permite 0 RPM con protección térmica en equipos compatibles y 100% sostenido. Úsalo con cuidado.";
 "settings.safety.ranges.current" = "Rango manual actual";
 "settings.safety.restore.title" = "Devolver el control a macOS";
 "settings.safety.restore.caption" = "Devuelve los ventiladores al control automático del sistema de inmediato, como si MacGauge no estuviera corriendo.";
@@ -314,3 +314,14 @@
 "about.update_retry" = "Reintentar";
 "about.update_check" = "Buscar actualizaciones";
 "about.update_up_to_date" = "Estás al día";
+
+"schedule.daily" = "Horario diario";
+"schedule.hint" = "Cada modo empieza a su hora local con MacGauge abierto. Elegir un modo o Auto desactiva el horario.";
+"schedule.conflict" = "Horario desactivado. Elige dos horas de inicio diferentes.";
+"curve.set_zero" = "Ajustar punto a 0 RPM";
+"curve.stop_locked" = "Para usar 0 RPM, desbloquea los rangos extremos en Seguridad.";
+"curve.stop_unsupported" = "Para usar 0 RPM, todos los ventiladores deben indicar un mínimo de cero y lecturas válidas.";
+"curve.stop_hint" = "0 RPM requiere sensores por debajo de %d°C. Si hace falta enfriar, macOS toma el control.";
+"curve.stop_protected" = "0 RPM en pausa. macOS controla los ventiladores hasta que sea seguro volver a pararlos.";
+"curve.stop_waiting" = "Los ventiladores siguen girando hasta que baje un poco más la temperatura, para no parar y arrancar sin cesar.";
+"curve.stop_declined" = "Se rechazó la parada. Comprueba las RPM y el control automático.";

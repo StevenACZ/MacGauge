@@ -29,7 +29,15 @@ final class AppModel: ObservableObject {
     private var manualApplyTask: Task<Void, Never>?
     private var curveTask: Task<Void, Never>?
     private var curveRunID: UUID?
-    private var pendingFanTargetApplyPercent: Double?
+    private var pendingFanTargetApply = false
+    private let now: () -> Date
+    private var stopRenewalTask: Task<Void, Never>?
+    private var scheduleTimer: AnyCancellable?
+    private var activeScheduleMode: FanControlMode?
+    private var lastStopRenewal: Date?
+    private var quitting = false
+    @Published private var stopGate = FanStopGate()
+    @Published private(set) var stopDeclined = false
     private var lastAppliedCurvePercent: Double?
     private var didRunLiveControl = false
     private var suppressManualApply = false
@@ -38,14 +46,16 @@ final class AppModel: ObservableObject {
     private var contestedStreak = 0
     private let log = Logger(subsystem: "com.stevenacz.MacFan", category: "app-model")
 
-    init() {
-        settings = AppSettingsStore()
+    init(defaults: UserDefaults = .standard, now: @escaping () -> Date = Date.init) {
+        self.now = now
+        settings = AppSettingsStore(defaults: defaults)
         monitor = FanMonitor()
         systemStats = SystemStatsMonitor()
         loginManager = LaunchAtLoginManager()
         helperService = HelperCommandService()
         bindManualSlider()
         bindControlMode()
+        bindSchedule()
         bindDangerousRanges()
         bindHelperReadiness()
         bindControlTick()
@@ -67,21 +77,20 @@ final class AppModel: ObservableObject {
     }
 
     var manualDisplayPercent: Double {
-        boundedManualPercent(settings.manualPercent)
+        safeTarget(settings.manualPercent, snapshot: monitor.snapshot) ?? boundedManualPercent(settings.manualPercent)
     }
 
     var minimumFanPercent: Double {
-        targetRules.minimumPercentFloor(
-            fans: monitor.snapshot.fans,
-            dangerousUnlocked: settings.dangerousRangesUnlocked
-        )
+        manualPercentRange.lowerBound
     }
 
     var manualPercentRange: ClosedRange<Double> {
-        targetRules.manualPercentRange(
+        let range = targetRules.manualPercentRange(
             fans: monitor.snapshot.fans,
             dangerousUnlocked: settings.dangerousRangesUnlocked
         )
+        guard range.lowerBound == 0, !supportsStop else { return range }
+        return 20...range.upperBound
     }
 
     var curveTargetPercent: Double? {
@@ -89,8 +98,7 @@ final class AppModel: ObservableObject {
     }
 
     var effectiveCurveTargetPercent: Double? {
-        guard let percent = curveTargetPercent else { return nil }
-        return boundedManualPercent(percent)
+        effectiveCurveTargetPercent(for: monitor.snapshot)
     }
 
     var curveTargetRPM: Double? {
@@ -108,10 +116,51 @@ final class AppModel: ObservableObject {
 
     func start() {
         monitor.start(refreshIntervalSeconds: settings.controlTickSeconds)
+        configureSchedule()
         helperService.startMonitoring()
         log.info(
             "app started mode=\(self.settings.controlMode.rawValue, privacy: .public)"
         )
+    }
+
+    func selectMode(_ mode: FanControlMode) {
+        if settings.fanSchedule.enabled { settings.fanSchedule.enabled = false }
+        if settings.controlMode != mode { settings.controlMode = mode }
+    }
+
+    func checkSchedule(at date: Date, calendar: Calendar = .autoupdatingCurrent) {
+        guard !isWriting, !quitting,
+            let mode = settings.fanSchedule.mode(at: date, calendar: calendar),
+            activeScheduleMode != mode || settings.controlMode != mode
+        else { return }
+        activeScheduleMode = mode
+        if settings.controlMode != mode {
+            settings.controlMode = mode
+        } else {
+            handleControlModeChange(mode)
+        }
+    }
+
+    private func bindSchedule() {
+        settings.$fanSchedule
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.configureSchedule() }
+            .store(in: &cancellables)
+    }
+
+    private func configureSchedule() {
+        scheduleTimer = nil
+        activeScheduleMode = nil
+        guard settings.fanSchedule.enabled, settings.fanSchedule.valid, !quitting else { return }
+        checkSchedule(at: now())
+        scheduleTimer = Timer.publish(every: 1, tolerance: 0.2, on: .main, in: .common)
+            .autoconnect()
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.checkSchedule(at: self.now())
+            }
     }
 
     func authorizeHelper() {
@@ -153,26 +202,31 @@ final class AppModel: ObservableObject {
             lastActionMessage = helperStatusSummary
             return
         }
-        let percent = manualDisplayPercent
         isManualControlActive = true
-        applyManualPercent(percent)
+        applyManualPercent()
     }
 
     func restoreAutomatic() {
+        settings.fanSchedule.enabled = false
+        pendingModeActivationAfterHelperReady = false
+        isManualControlActive = false
         guard helperReady else {
             lastActionMessage = helperStatusSummary
             return
         }
         manualApplyTask?.cancel()
+        stopRenewalTask?.cancel()
         stopCurveRun()
         curveSuspended = true
-        pendingFanTargetApplyPercent = nil
+        pendingFanTargetApply = false
         isWriting = true
         lastActionMessage = "status.restoring_automatic".localized
         Task {
             do {
                 lastActionMessage = try await helperService.restoreAutomatic()
                 didRunLiveControl = false
+                lastStopRenewal = nil
+                stopDeclined = false
                 monitor.refresh()
                 resetManualSliderToAutomatic()
             } catch {
@@ -203,16 +257,7 @@ final class AppModel: ObservableObject {
         curveTask = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                // The monitor's own poll already refreshes at the control tick;
-                // reading the published snapshot avoids doubling SMC traffic.
-                let snapshot = self.monitor.snapshot
-                let percent = self.effectiveCurveTargetPercent(for: snapshot.temperatureCelsius)
-                self.log.debug(
-                    "curve tick temp=\(snapshot.temperatureCelsius ?? -1, privacy: .public) percent=\(percent ?? -1, privacy: .public) writing=\(self.isWriting, privacy: .public) helperReady=\(self.helperReady, privacy: .public)"
-                )
-                if !self.isWriting, let percent {
-                    await self.applyCurveTargetIfNeeded(percent: percent)
-                }
+                await self.applyCurveTargetIfNeeded()
                 try? await Task.sleep(nanoseconds: self.controlTickNanoseconds)
             }
             await MainActor.run {
@@ -242,7 +287,7 @@ final class AppModel: ObservableObject {
     }
 
     var needsHelperCoordinationOnQuit: Bool {
-        didRunLiveControl && helperReady
+        (didRunLiveControl || fanApplyInFlight) && helperReady
     }
 
     /// Runs the quit-time helper handshake — restore automatic, or only
@@ -251,10 +296,13 @@ final class AppModel: ObservableObject {
     /// result: the task group still awaits the helper child, so a wedged XPC
     /// connection adds that command's own timeout on top.
     func coordinateHelperForQuit(timeoutSeconds: Double = 2) async {
+        quitting = true
+        stopRenewalTask?.cancel()
+        scheduleTimer = nil
         stopCurveRun()
         manualApplyTask?.cancel()
         let service = helperService
-        let restoresAutomatic = settings.restoreAutomaticOnQuit
+        let restoresAutomatic = settings.restoreAutomaticOnQuit || lastStopRenewal != nil || fanApplyInFlight
         await withTaskGroup(of: Void.self) { group in
             group.addTask { @MainActor in
                 if restoresAutomatic {
@@ -291,15 +339,17 @@ final class AppModel: ObservableObject {
         settings.$manualPercent
             .dropFirst()
             .sink { [weak self] percent in
-                self?.scheduleManualApply(percent: percent)
+                guard let self else { return }
+                if self.settings.controlMode == .manual { self.restartStopGate(manualPercent: percent) }
+                self.scheduleManualApply()
             }
             .store(in: &cancellables)
     }
 
     private func bindControlMode() {
         settings.$controlMode
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .sink { [weak self] mode in
                 self?.handleControlModeChange(mode)
             }
@@ -307,11 +357,17 @@ final class AppModel: ObservableObject {
     }
 
     private func bindDangerousRanges() {
+        monitor.readsStopTemperature = settings.dangerousRangesUnlocked
         settings.$dangerousRangesUnlocked
-            .dropFirst()
             .removeDuplicates()
+            .dropFirst()
             .sink { [weak self] unlocked in
+                self?.monitor.readsStopTemperature = unlocked
+                if let self { self.updateStopGate(for: self.monitor.snapshot, unlocked: unlocked) }
                 self?.reclampManualTarget(dangerousUnlocked: unlocked)
+                if !unlocked {
+                    Task { [weak self] in await self?.applyCurveTargetIfNeeded() }
+                }
             }
             .store(in: &cancellables)
     }
@@ -350,25 +406,33 @@ final class AppModel: ObservableObject {
 
     private func bindCurveSnapshot() {
         monitor.$snapshot
-            .map { [weak self] snapshot in
-                self?.effectiveCurveTargetPercent(for: snapshot.temperatureCelsius)
+            .dropFirst()
+            .sink { [weak self] snapshot in
+                self?.updateStopGate(for: snapshot)
             }
-            .removeDuplicates { [weak self] lhs, rhs in
-                self?.curvePercentChangeIsNegligible(lhs, rhs) ?? (lhs == nil && rhs == nil)
+            .store(in: &cancellables)
+        monitor.steadyPoll
+            .sink { [weak self] in
+                guard let self else { return }
+                self.updateStopGate(for: self.monitor.snapshot)
+                guard self.settings.controlMode == .manual, self.stopGate.answer == .stop, self.lastStopRenewal == nil,
+                    !self.fanApplyInFlight
+                else { return }
+                self.applyManualPercent()
             }
-            .sink { [weak self] percent in
-                guard let self,
-                    self.settings.controlMode == .curve,
-                    !self.curveSuspended,
-                    self.helperReady,
-                    !self.isWriting,
-                    !self.fanApplyInFlight,
-                    let percent
-                else {
-                    return
-                }
-                Task {
-                    await self.applyCurveTargetIfNeeded(percent: percent)
+            .store(in: &cancellables)
+        monitor.$snapshot
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self, !self.fanApplyInFlight else { return }
+                if self.settings.controlMode == .curve {
+                    Task { await self.applyCurveTargetIfNeeded() }
+                } else if self.isManualControlActive
+                    && (self.settings.manualPercent == 0 || self.lastStopRenewal != nil
+                        || !self.didRunLiveControl)
+                {
+                    self.applyManualPercent()
                 }
             }
             .store(in: &cancellables)
@@ -407,7 +471,7 @@ final class AppModel: ObservableObject {
     }
 
     private func curveTargetPercent(for temperature: Double?) -> Double? {
-        guard let temperature,
+        guard let temperature, temperature.isFinite,
             let curve = settings.curve
         else {
             return nil
@@ -415,12 +479,92 @@ final class AppModel: ObservableObject {
         return curve.percent(for: temperature)
     }
 
-    private func effectiveCurveTargetPercent(for temperature: Double?) -> Double? {
-        guard let percent = curveTargetPercent(for: temperature) else { return nil }
-        return boundedManualPercent(percent)
+    var supportsStop: Bool { FanStopPolicy.supported(by: fans) }
+
+    var stopProtected: Bool {
+        let requested = settings.controlMode == .manual ? settings.manualPercent : curveTargetPercent
+        return requested == 0 && supportsStop && settings.dangerousRangesUnlocked
+            && safeTarget(0, snapshot: monitor.snapshot) == nil
+    }
+
+    private var stopWaiting: Bool {
+        settings.controlMode == .curve && curveTargetPercent == 0 && supportsStop && settings.dangerousRangesUnlocked
+            && stopGate.answer == .keepRunning
+    }
+
+    var stopNotice: String {
+        if stopDeclined { return "curve.stop_declined".localized }
+        if stopProtected { return "curve.stop_protected".localized }
+        if stopWaiting { return "curve.stop_waiting".localized }
+        if !supportsStop { return "curve.stop_unsupported".localized }
+        if !settings.dangerousRangesUnlocked { return "curve.stop_locked".localized }
+        return "curve.stop_hint".localized(Int(FanStopPolicy.temperatureLimit))
+    }
+
+    var curveTargetLabel: String {
+        if stopDeclined { return "--" }
+        if stopProtected { return "popover.auto".localized }
+        guard let percent = effectiveCurveTargetPercent else { return "--" }
+        return "\(AppFormatters.percent(percent))  \(AppFormatters.approximateRPM(curveTargetRPM))"
+    }
+
+    private func safeTarget(_ percent: Double, snapshot: FanSnapshot) -> Double? {
+        FanStopPolicy.target(
+            requested: percent, fans: snapshot.fans, unlocked: settings.dangerousRangesUnlocked,
+            stop: stopGate.answer
+        )
+    }
+
+    /// Settings and snapshots publish on willSet, so callers inside a sink pass
+    /// the received value.
+    private func updateStopGate(
+        for snapshot: FanSnapshot, mode: FanControlMode? = nil, manualPercent: Double? = nil, unlocked: Bool? = nil
+    ) {
+        var gate = stopGate
+        if unlocked ?? settings.dangerousRangesUnlocked {
+            let manual = (mode ?? settings.controlMode) == .manual
+            let request = { (margin: Double) -> Double? in
+                guard FanStopPolicy.supported(by: snapshot.fans) else { return nil }
+                if manual { return manualPercent ?? self.settings.manualPercent }
+                return self.curveTargetPercent(for: snapshot.temperatureCelsius.map { $0 + margin })
+            }
+            gate.update(
+                request: request(0), warmerRequest: request(FanStopPolicy.resumeMarginCelsius),
+                temperature: snapshot.stopTemperatureCelsius, thermalState: snapshot.thermalState, now: now()
+            )
+        } else {
+            gate = FanStopGate()
+        }
+        if gate != stopGate { stopGate = gate }
+    }
+
+    private func restartStopGate(mode: FanControlMode? = nil, manualPercent: Double? = nil) {
+        stopGate = FanStopGate()
+        updateStopGate(for: monitor.snapshot, mode: mode, manualPercent: manualPercent)
+    }
+
+    /// Only a firmware veto needs the user. Every other refusal retries once
+    /// the gate allows it.
+    func stopFailed(_ error: Error) {
+        lastStopRenewal = nil
+        lastAppliedCurvePercent = nil
+        let refusal = (error as? HelperResponseError)?.stopRefusal ?? .interrupted
+        if refusal == .firmware {
+            stopDeclined = true
+        } else {
+            stopGate.stopEnded(refusal, now: now())
+        }
+    }
+
+    private func effectiveCurveTargetPercent(for snapshot: FanSnapshot) -> Double? {
+        guard let percent = curveTargetPercent(for: snapshot.temperatureCelsius) else { return nil }
+        return safeTarget(percent, snapshot: snapshot)
     }
 
     private func handleControlModeChange(_ mode: FanControlMode) {
+        pendingFanTargetApply = false
+        stopDeclined = false
+        restartStopGate(mode: mode)
         switch mode {
         case .manual:
             pendingModeActivationAfterHelperReady = !helperReady
@@ -428,7 +572,6 @@ final class AppModel: ObservableObject {
             applyManualPercentNow()
         case .curve:
             pendingModeActivationAfterHelperReady = !helperReady
-            pendingFanTargetApplyPercent = nil
             lastAppliedCurvePercent = nil
             manualApplyTask?.cancel()
             isManualControlActive = false
@@ -455,7 +598,7 @@ final class AppModel: ObservableObject {
         lastAppliedCurvePercent = nil
     }
 
-    private func scheduleManualApply(percent: Double) {
+    private func scheduleManualApply() {
         guard !suppressManualApply else { return }
         guard settings.controlMode == .manual else { return }
         manualApplyTask?.cancel()
@@ -465,7 +608,6 @@ final class AppModel: ObservableObject {
             return
         }
         isManualControlActive = true
-        let boundedPercent = boundedManualPercent(percent)
         let fireDate = debounceWindow.fireDate(after: Date())
         lastActionMessage = "status.applying_after_slider".localized
         manualApplyTask = Task { [weak self] in
@@ -473,7 +615,8 @@ final class AppModel: ObservableObject {
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }
             await MainActor.run {
-                self?.applyManualPercent(boundedPercent)
+                self?.stopDeclined = false
+                self?.applyManualPercent()
             }
         }
     }
@@ -490,29 +633,22 @@ final class AppModel: ObservableObject {
         return UInt64(seconds * 1_000_000_000)
     }
 
-    private func applyManualPercent(_ percent: Double) {
-        Task {
-            await applyManualPercentAsync(percent: percent)
+    private func applyManualPercent() {
+        Task { [weak self] in
+            guard let self, self.settings.controlMode == .manual, self.isManualControlActive else { return }
+            await self.applyCurrentTarget()
         }
     }
 
-    private func applyCurveTargetIfNeeded(percent: Double) async {
+    private func applyCurveTargetIfNeeded() async {
         guard settings.controlMode == .curve, !curveSuspended, helperReady, !isWriting else { return }
-        let boundedPercent = boundedManualPercent(percent)
-        let targetOutOfSync = fanTargetOutOfSync
-        guard !curvePercentChangeIsNegligible(lastAppliedCurvePercent, boundedPercent) || targetOutOfSync else {
-            log.debug("curve apply skipped; percent unchanged and fan in sync")
+        let percent = effectiveCurveTargetPercent
+        if let percent, percent > 0, curvePercentChangeIsNegligible(lastAppliedCurvePercent, percent),
+            !fanTargetOutOfSync, !fanApplyInFlight
+        {
             return
         }
-        guard !fanApplyInFlight else {
-            pendingFanTargetApplyPercent = boundedPercent
-            log.debug("curve apply queued; percent=\(boundedPercent, privacy: .public)")
-            return
-        }
-        log.info(
-            "curve applying percent=\(boundedPercent, privacy: .public) targetRPM=\(self.curveTargetRPM ?? -1, privacy: .public) reason=\(targetOutOfSync ? "target-out-of-sync" : "percent-change", privacy: .public)"
-        )
-        await applyManualPercentAsync(percent: boundedPercent)
+        await applyCurrentTarget()
     }
 
     private var fanTargetOutOfSync: Bool {
@@ -538,7 +674,7 @@ final class AppModel: ObservableObject {
         case .manual:
             livePercent = manualDisplayPercent
         case .curve:
-            livePercent = effectiveCurveTargetPercent(for: snapshot.temperatureCelsius)
+            livePercent = effectiveCurveTargetPercent(for: snapshot)
         }
         guard didRunLiveControl, !snapshot.fans.isEmpty, let percent = livePercent else {
             contestedStreak = 0
@@ -575,60 +711,69 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func applyManualPercentAsync(percent: Double) async {
-        guard helperReady else {
-            lastActionMessage = helperStatusSummary
-            return
+    private func renewGuardedStop() {
+        stopRenewalTask?.cancel()
+        stopRenewalTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(FanStopPolicy.renewalSeconds * 1_000_000_000))
+            guard let self, !Task.isCancelled, self.lastStopRenewal != nil else { return }
+            _ = await self.monitor.refreshNow()
+            guard !Task.isCancelled, self.lastStopRenewal != nil else { return }
+            await self.applyCurrentTarget()
         }
-        guard !isWriting else { return }
+    }
 
-        let boundedPercent = boundedManualPercent(percent)
-        let showsApplyingState = settings.controlMode == .manual
+    private func applyCurrentTarget() async {
+        guard helperReady, !isWriting, !quitting else { return }
+        let manual = settings.controlMode == .manual
+        guard manual ? isManualControlActive : !curveSuspended else { return }
         if fanApplyInFlight {
-            pendingFanTargetApplyPercent = boundedPercent
-            if showsApplyingState {
-                lastActionMessage = "status.apply_queued".localized
-            }
+            pendingFanTargetApply = true
             return
         }
 
-        fanApplyInFlight = true
-        if showsApplyingState {
-            isApplyingFanTarget = true
-            lastActionMessage = "status.applying".localized
-        }
-        do {
-            let result = try await helperService.setPercent(
-                boundedPercent,
-                allowDangerous: settings.dangerousRangesUnlocked,
-                allowZero: boundedPercent == 0 && settings.dangerousRangesUnlocked
-            )
-            log.info(
-                "fan target applied mode=\(self.settings.controlMode.rawValue, privacy: .public) percent=\(boundedPercent, privacy: .public) actualRPM=\(result.actualRPM ?? -1, privacy: .public) smcMode=\(result.mode ?? -1, privacy: .public) contested=\(result.contested, privacy: .public)"
-            )
-            didRunLiveControl = true
-            if settings.controlMode == .curve {
-                lastAppliedCurvePercent = boundedPercent
+        let percent = manual ? safeTarget(settings.manualPercent, snapshot: monitor.snapshot) : effectiveCurveTargetPercent
+        if percent == 0 {
+            guard !stopDeclined else { return }
+            if let lastStopRenewal, (0..<FanStopPolicy.renewalSeconds).contains(Date().timeIntervalSince(lastStopRenewal)) {
+                return
             }
-            if showsApplyingState {
-                lastActionMessage = result.message
+        } else {
+            if stopDeclined { stopDeclined = false }
+        }
+        guard percent != nil || didRunLiveControl else { return }
+        fanApplyInFlight = true
+        isApplyingFanTarget = manual
+        do {
+            if let percent {
+                let result = try await helperService.setPercent(
+                    percent, allowDangerous: settings.dangerousRangesUnlocked,
+                    allowZero: percent == 0 && settings.dangerousRangesUnlocked, renewing: lastStopRenewal != nil
+                )
+                didRunLiveControl = true
+                lastStopRenewal = percent == 0 ? Date() : nil
+                if percent == 0, !quitting, !isWriting { renewGuardedStop() }
+                lastAppliedCurvePercent = manual ? nil : percent
+                if manual { lastActionMessage = result.message }
+            } else {
+                lastActionMessage = try await helperService.restoreAutomatic()
+                didRunLiveControl = false
+                lastAppliedCurvePercent = nil
+                lastStopRenewal = nil
             }
             _ = await monitor.refreshNow()
         } catch {
             lastActionMessage = error.localizedDescription
+            if percent == 0 {
+                stopFailed(error)
+                if (try? await helperService.restoreAutomatic()) != nil { didRunLiveControl = false }
+            }
             log.error("fan target apply failed: \(error.localizedDescription, privacy: .public)")
         }
         fanApplyInFlight = false
-        if showsApplyingState {
-            isApplyingFanTarget = false
-        }
-        if let pendingPercent = pendingFanTargetApplyPercent {
-            pendingFanTargetApplyPercent = nil
-            if settings.controlMode == .curve {
-                await applyCurveTargetIfNeeded(percent: pendingPercent)
-            } else {
-                await applyManualPercentAsync(percent: pendingPercent)
-            }
+        isApplyingFanTarget = false
+        if pendingFanTargetApply {
+            pendingFanTargetApply = false
+            await applyCurrentTarget()
         }
     }
 
@@ -652,7 +797,11 @@ final class AppModel: ObservableObject {
     }
 
     private func activateSelectedModeAfterHelperReady() {
-        if pendingModeActivationAfterHelperReady {
+        if let mode = settings.fanSchedule.mode(at: now()), mode != settings.controlMode {
+            checkSchedule(at: now())
+            return
+        }
+        if pendingModeActivationAfterHelperReady || settings.fanSchedule.enabled {
             pendingModeActivationAfterHelperReady = false
             activateSelectedModeIfNeeded()
             return

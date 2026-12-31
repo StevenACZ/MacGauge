@@ -5,7 +5,8 @@
 - Read-only commands run as the normal user.
 - CLI write commands are dry-run by default; live writes require `sudo`,
   `--live`, and `--i-understand`.
-- 0 RPM requires `--allow-zero --allow-dangerous`. Targets below the reported
+- The app uses [guarded fan stops](how-it-works.md#scheduling-and-fan-stops).
+- In the CLI, 0 RPM requires `--allow-zero --allow-dangerous`. Targets below the reported
   minimum, above the maximum, ≤10%, or ≥95% require `--allow-dangerous`.
 - The app registers a narrow SMAppService LaunchDaemon helper only from
   Settings > Safety. It exposes only fan-control actions over XPC, verifies

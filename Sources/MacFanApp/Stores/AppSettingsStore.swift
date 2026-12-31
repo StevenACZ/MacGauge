@@ -5,6 +5,7 @@ import MacFanCore
 final class AppSettingsStore: ObservableObject {
     private enum Key {
         static let temperatureUnit = "temperatureUnit"
+        static let fanSchedule = "fanSchedule"
         static let controlMode = "controlMode"
         static let manualPercent = "manualPercent"
         static let curvePoints = "curvePoints"
@@ -48,6 +49,10 @@ final class AppSettingsStore: ObservableObject {
 
     @Published var temperatureUnit: TemperatureUnit {
         didSet { defaults.set(temperatureUnit.rawValue, forKey: Key.temperatureUnit) }
+    }
+
+    @Published var fanSchedule: FanSchedule {
+        didSet { defaults.set(try? JSONEncoder().encode(fanSchedule), forKey: Key.fanSchedule) }
     }
 
     @Published var controlMode: FanControlMode {
@@ -204,6 +209,13 @@ final class AppSettingsStore: ObservableObject {
         self.defaults = defaults
 
         temperatureUnit = TemperatureUnit(rawValue: defaults.string(forKey: Key.temperatureUnit) ?? "") ?? .celsius
+        if let data = defaults.data(forKey: Key.fanSchedule),
+            let saved = try? JSONDecoder().decode(FanSchedule.self, from: data), saved.valid
+        {
+            fanSchedule = saved
+        } else {
+            fanSchedule = FanSchedule()
+        }
         controlMode = FanControlMode(rawValue: defaults.string(forKey: Key.controlMode) ?? "") ?? .manual
 
         let storedPercent = defaults.object(forKey: Key.manualPercent) as? Double

@@ -32,6 +32,8 @@ public struct FanWriteResult: Sendable {
 
 public enum FanContestedRules {
     public static let manualModeValue = 1
+    /// Automatic, manual and the system mode seen on M3/M4.
+    public static let knownModeValues: Set<Int> = [0, manualModeValue, 3]
     public static let contestedRPMThreshold = 400.0
     // fpe2 stores quarter-RPM steps, so a faithful readback can differ from
     // the requested value by fractions of an RPM.
@@ -147,6 +149,23 @@ public final class FanController {
     public func forceTestValue() -> Int? {
         guard let value = try? smc.readKey("Ftst").number else { return nil }
         return Int(value)
+    }
+
+    public func requestGuardedStop(index: Int) throws {
+        // No Ftst unlock or reassertion for a stop. Respect a firmware veto.
+        do {
+            let key = try readMode(index: index).key
+            let info = try smc.keyInfo(key)
+            try smc.writeKey(key, bytes: SMCCodec.encodeNumber(1, for: info))
+            try writeTarget(index: index, rpm: 0)
+        } catch SMCError.firmware(let key, let result) {
+            throw FanStopError(.firmware, SMCError.firmware(key: key, result: result).localizedDescription)
+        }
+        guard try readMode(index: index).mode == FanContestedRules.manualModeValue,
+            try readNumber("F\(index)Tg") == 0
+        else {
+            throw FanStopError(.firmware, "The system declined the fan stop.")
+        }
     }
 
     public func setTargetRPM(index: Int, rpm: Double) throws -> FanWriteStrategy {

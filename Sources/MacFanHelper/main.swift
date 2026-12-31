@@ -8,7 +8,7 @@ import os
 private let toolPath = "/Library/PrivilegedHelperTools/\(HelperPaths.label)"
 private let plistPath = "/Library/LaunchDaemons/\(HelperPaths.launchDaemonPlistName)"
 private let helperLog = Logger(subsystem: "com.stevenacz.MacFan", category: "helper")
-private let helperVersion = "5.0"
+private let helperVersion = "6.0"
 
 /// Awake-time seconds; unlike wall clock it never advances during sleep, so
 /// watchdog staleness only counts time the machine was actually running.
@@ -136,6 +136,42 @@ private enum LegacyInstaller {
     }
 }
 
+private final class SMCFanStopHardware: FanStopHardware {
+    // Finding the temperature keys takes thousands of kernel calls, so the
+    // reader is kept until it stops answering.
+    private var reader: TemperatureReader?
+
+    var thermalState: String { SystemInfo.thermalState }
+
+    func fans() throws -> [FanInfo] {
+        try controller().allFans()
+    }
+
+    func temperatures() throws -> [TemperatureReading] {
+        let current = try reader ?? TemperatureReader(smc: SMCClient())
+        reader = nil
+        let readings = try current.readings(includeAll: true)
+        if !readings.isEmpty { reader = current }
+        return readings
+    }
+
+    func requestStop(index: Int) throws {
+        try controller().requestGuardedStop(index: index)
+    }
+
+    func returnToAutomatic(index: Int) throws {
+        try controller().returnToAutomatic(index: index)
+    }
+
+    func resetForceTest() throws {
+        try controller().resetForceTestIfAvailable()
+    }
+
+    private func controller() throws -> FanController {
+        try FanController(smc: SMCClient())
+    }
+}
+
 private struct ConsoleUser {
     let name: String
     let uid: uid_t
@@ -150,14 +186,68 @@ private final class Daemon: NSObject, NSXPCListenerDelegate, MacFanHelperXPCProt
     // Guarded by commandQueue, like every SMC write.
     private var watchdog = HelperWatchdogState(nowUptime: uptimeNow())
     private var watchdogTimer: DispatchSourceTimer?
+    private var stopTimer: DispatchSourceTimer?
+    private var terminationSignal: TerminationSignal?
+    private lazy var stopGuard = FanStopGuard(
+        hardware: SMCFanStopHardware(),
+        environment: .init(
+            uptime: uptimeNow,
+            date: { Date() },
+            setRecoveryMark: Self.setStopRecoveryMark,
+            setChecking: { [weak self] in self?.setStopChecking($0) },
+            released: { [weak self] in self?.watchdog.disarm() },
+            wait: { Thread.sleep(forTimeInterval: $0) }
+        )
+    )
 
     func run() throws -> Never {
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         listener.delegate = self
-        listener.resume()
         startWatchdogTimer()
+        terminationSignal = TerminationSignal(queue: commandQueue) { [weak self] in
+            helperLog.info("termination requested; releasing any fan stop first")
+            guard let self else { exit(0) }
+            self.stopGuard.terminate { exit(0) }
+        }
+        commandQueue.async { [weak self] in
+            guard let self, UserDefaults.standard.bool(forKey: Self.stopRecoveryKey) else { return }
+            self.stopGuard.recover()
+        }
+        listener.resume()
         RunLoop.current.run()
         throw MacFanError("Helper listener stopped unexpectedly.")
+    }
+
+    private static let stopRecoveryKey = "recoverGuardedFanStop"
+
+    private static func setStopRecoveryMark(_ active: Bool) -> Bool {
+        if active {
+            UserDefaults.standard.set(true, forKey: stopRecoveryKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: stopRecoveryKey)
+        }
+        return UserDefaults.standard.synchronize()
+    }
+
+    private func setStopChecking(_ active: Bool) {
+        stopTimer?.cancel()
+        stopTimer = nil
+        guard active else { return }
+        let timer = DispatchSource.makeTimerSource(queue: commandQueue)
+        timer.schedule(deadline: .now() + 1, repeating: 1, leeway: .milliseconds(100))
+        timer.setEventHandler { [weak self] in
+            guard let self, self.stopGuard.isActive else { return }
+            self.stopGuard.check()
+            if self.stopGuard.isActive, !self.stopGuard.isStopped {
+                helperLog.error("Failed to restore automatic cooling, retrying in one second")
+            }
+        }
+        stopTimer = timer
+        timer.resume()
+    }
+
+    private func releaseStopIfNeeded() throws {
+        guard !stopGuard.isActive || stopGuard.release() else { throw MacFanError("Cooling recovery in progress.") }
     }
 
     private func startWatchdogTimer() {
@@ -254,7 +344,8 @@ private final class Daemon: NSObject, NSXPCListenerDelegate, MacFanHelperXPCProt
             return try execute(command)
         } catch {
             helperLog.error("command failed: \(error.localizedDescription, privacy: .public)")
-            return HelperResponse(id: command.id, ok: false, message: error.localizedDescription)
+            return HelperResponse(
+                id: command.id, ok: false, message: error.localizedDescription, stopRefusal: (error as? FanStopError)?.refusal)
         }
     }
 
@@ -273,6 +364,7 @@ private final class Daemon: NSObject, NSXPCListenerDelegate, MacFanHelperXPCProt
             helperLog.debug("ping")
             return HelperResponse(id: command.id, ok: true, message: "helper ready", helperVersion: helperVersion)
         case .shutdown:
+            try releaseStopIfNeeded()
             helperLog.info("shutdown requested; exiting so launchd relaunches the current binary")
             // Exiting via the serial command queue lets in-flight commands
             // finish; the short delay lets this reply flush first.
@@ -280,9 +372,13 @@ private final class Daemon: NSObject, NSXPCListenerDelegate, MacFanHelperXPCProt
                 exit(0)
             }
             return HelperResponse(id: command.id, ok: true, message: "Helper exiting for reload", helperVersion: helperVersion)
+        case .guardedStop, .renewGuardedStop:
+            try stopGuard.handle(command)
+            return HelperResponse(id: command.id, ok: true, message: "Guarded 0 RPM target")
         case .setPercent:
-            guard let percent = command.percent else {
-                throw MacFanError("Missing percent.")
+            try releaseStopIfNeeded()
+            guard let percent = command.percent, percent > 0 else {
+                throw MacFanError("Expected a positive fan percentage.")
             }
             try safety.validate(
                 percent: percent,
@@ -310,6 +406,7 @@ private final class Daemon: NSObject, NSXPCListenerDelegate, MacFanHelperXPCProt
             var results: [HelperFanResult] = []
             for fan in fans {
                 let rpm = try controller.targetRPM(forPercent: percent, fan: fan)
+                guard rpm.isFinite, rpm >= 1 else { throw MacFanError("Expected a positive fan speed.") }
                 try safety.validate(rpm: rpm, fan: fan, percent: percent, allowDangerous: command.allowDangerous)
                 let result = try controller.setTargetRPMVerified(index: fan.index, rpm: rpm)
                 helperLog.info(
@@ -339,6 +436,10 @@ private final class Daemon: NSObject, NSXPCListenerDelegate, MacFanHelperXPCProt
                 fans: results
             )
         case .automatic:
+            if stopGuard.isActive {
+                try releaseStopIfNeeded()
+                return HelperResponse(id: command.id, ok: true, message: "Automatic control restored")
+            }
             let failures = restoreAllFansToAutomatic()
             guard failures.isEmpty else {
                 let detail = failures.joined(separator: "; ")
@@ -349,6 +450,10 @@ private final class Daemon: NSObject, NSXPCListenerDelegate, MacFanHelperXPCProt
             helperLog.info("automatic control restored")
             return HelperResponse(id: command.id, ok: true, message: "Automatic control restored")
         case .disarmWatchdog:
+            if stopGuard.isActive {
+                try releaseStopIfNeeded()
+                return HelperResponse(id: command.id, ok: true, message: "Automatic control restored")
+            }
             watchdog.disarm()
             helperLog.info("watchdog disarmed by client; manual control stays as-is")
             return HelperResponse(id: command.id, ok: true, message: "Watchdog disarmed", helperVersion: helperVersion)

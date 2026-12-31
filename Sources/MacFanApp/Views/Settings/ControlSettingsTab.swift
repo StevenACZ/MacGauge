@@ -22,12 +22,17 @@ struct ControlSettingsTab: View {
                             previewHeight: 40,
                             mocksMenuBar: false,
                             compactPreviewWidth: 124,
-                            action: { settings.controlMode = mode }
+                            action: { model.selectMode(mode) }
                         ) {
                             ControlModeSample(mode: mode, settings: settings)
                         }
                     }
                 }
+
+                Divider()
+
+                FanScheduleRow(schedule: $settings.fanSchedule)
+                    .disabled(model.isWriting)
             }
 
             switch settings.controlMode {
@@ -50,6 +55,49 @@ struct ControlSettingsTab: View {
     }
 }
 
+struct FanScheduleRow: View {
+    @Binding var schedule: FanSchedule
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 14) {
+                Toggle(isOn: $schedule.enabled) {
+                    Label("schedule.daily".localized, systemImage: "clock")
+                        .font(.callout.weight(.semibold))
+                }
+                .toggleStyle(.switch)
+                .disabled(!schedule.valid && !schedule.enabled)
+                Spacer(minLength: 0)
+                DatePicker("mode.manual".localized, selection: time(\.manualStart), displayedComponents: .hourAndMinute)
+                    .fixedSize()
+                DatePicker("mode.curve".localized, selection: time(\.curveStart), displayedComponents: .hourAndMinute)
+                    .fixedSize()
+            }
+            .environment(\.timeZone, TimeZone(secondsFromGMT: 0)!)
+            Text((schedule.valid ? "schedule.hint" : "schedule.conflict").localized)
+                .font(.caption)
+                .foregroundStyle(schedule.valid ? Color.secondary : Color.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func time(_ key: WritableKeyPath<FanSchedule, Int>) -> Binding<Date> {
+        // Use a fixed day in UTC to store wall-clock minutes, including DST gaps.
+        Binding(
+            get: { Date(timeIntervalSinceReferenceDate: Double(schedule[keyPath: key] * 60)) },
+            set: { value in
+                var calendar = Calendar(identifier: .gregorian)
+                calendar.timeZone = TimeZone(secondsFromGMT: 0)!
+                let minutes = calendar.component(.hour, from: value) * 60 + calendar.component(.minute, from: value)
+                var updated = schedule
+                updated[keyPath: key] = minutes
+                if !updated.valid { updated.enabled = false }
+                schedule = updated
+            }
+        )
+    }
+}
+
 private struct ManualControlSection: View {
     @ObservedObject var model: AppModel
     @ObservedObject var settings: AppSettingsStore
@@ -58,6 +106,11 @@ private struct ManualControlSection: View {
     var body: some View {
         SettingsSurface(icon: "slider.horizontal.3", title: "settings.control.manual_target".localized) {
             VStack(alignment: .leading, spacing: 12) {
+                if model.manualDisplayPercent == 0 || model.stopDeclined {
+                    Label(model.stopNotice, systemImage: "thermometer.medium")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
                 HStack(alignment: .firstTextBaseline, spacing: 10) {
                     Text(AppFormatters.percent(model.manualDisplayPercent))
                         .font(.system(size: 30, weight: .semibold, design: .rounded))
@@ -96,6 +149,17 @@ private struct CurveControlSection: View {
     var body: some View {
         SettingsSurface(icon: "point.3.connected.trianglepath.dotted", title: "settings.control.fan_curve".localized) {
             VStack(alignment: .leading, spacing: 12) {
+                HStack {
+                    Label(model.stopNotice, systemImage: "thermometer.medium")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 8)
+                    Text(AppFormatters.temperaturePrecise(monitor.snapshot.temperatureCelsius, unit: settings.temperatureUnit))
+                    Text(model.curveTargetLabel)
+                }
+                .monospacedDigit()
+
                 CurvePreview(
                     points: settings.curvePoints,
                     currentTemperature: monitor.snapshot.temperatureCelsius,
@@ -332,6 +396,11 @@ private struct CurvePointEditor: View {
                     .frame(width: 56)
                 Text("%")
                     .foregroundStyle(.secondary)
+            }
+
+            if percentRange.contains(0) {
+                Button("curve.set_zero".localized) { point.percent = 0 }
+                    .disabled(point.percent == 0)
             }
 
             if let rpm = estimatedRPM(point.percent) {

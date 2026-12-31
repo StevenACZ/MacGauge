@@ -320,10 +320,11 @@ final class HelperCommandService: ObservableObject {
         let contested: Bool
     }
 
-    func setPercent(_ percent: Double, allowDangerous: Bool, allowZero: Bool) async throws -> SetPercentResult {
+    func setPercent(_ percent: Double, allowDangerous: Bool, allowZero: Bool, renewing: Bool) async throws -> SetPercentResult {
+        let stopAction: HelperAction = renewing ? .renewGuardedStop : .guardedStop
         let response = try await sendReadyCommand(
             .init(
-                action: .setPercent,
+                action: percent == 0 ? stopAction : .setPercent,
                 fanIndexes: nil,
                 percent: percent,
                 allowDangerous: allowDangerous,
@@ -394,7 +395,7 @@ final class HelperCommandService: ObservableObject {
             throw HelperResponseError(message: "Helper returned a mismatched response.")
         }
         guard response.ok else {
-            throw HelperResponseError(message: response.message)
+            throw HelperResponseError(message: response.message, stopRefusal: response.stopRefusal)
         }
         return response
     }
@@ -508,8 +509,9 @@ private final class SingleShotContinuation<Value>: @unchecked Sendable {
     }
 }
 
-private struct HelperResponseError: LocalizedError {
+struct HelperResponseError: LocalizedError {
     let message: String
+    var stopRefusal: FanStopRefusal?
 
     var errorDescription: String? { message }
 }

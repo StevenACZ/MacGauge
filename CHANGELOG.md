@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 This project follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [Unreleased]
+
+## [1.8.0] - 2026-12-31
+
+### Added
+
+- Schedule Manual and Curve to start at different local times every day. Picking a mode or restoring automatic control cancels the schedule.
+- Set a curve point to 0 RPM on compatible Macs after unlocking extreme ranges. The helper monitors several chip sensors independently and returns control to macOS on heat, missing readings, a lost connection or when macOS ends it. A stop waits a minute and a clear temperature margin before it starts again.
+
+### Changed
+
+- Manual fan stops use the same protection as curve stops. A stopped fan cannot be left under manual control on quit.
+
 ## [1.7.4] - 2026-10-20
 
 ### Changed

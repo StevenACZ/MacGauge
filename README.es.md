@@ -23,6 +23,7 @@
 
 - **Lecturas en vivo:** la temperatura y las RPM de cada ventilador, siempre en la barra de menús.
 - **Manual o curva:** fija un porcentaje para todos los ventiladores o dibuja una curva por temperatura que trabaja sola.
+- **Horario diario** para cambiar entre Manual y Curva a las horas que elijas. Puedes ajustar un punto a 0 RPM con protección térmica en [equipos compatibles](docs/how-it-works.md#scheduling-and-fan-stops).
 - **CPU, memoria y red:** módulos opcionales con gráfico en vivo y panel de detalle.
 - **A tu gusto:** separación, largo del gráfico y colores de cada módulo, con vista previa en vivo.
 - **Control comprobado:** MacGauge relee cada cambio y te avisa si macOS recupera los ventiladores.

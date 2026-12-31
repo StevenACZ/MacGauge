@@ -23,6 +23,7 @@
 
 - **Live readings:** temperature and the RPM of every fan, always in the menu bar.
 - **Manual or curve:** set one percentage for all fans, or draw a temperature curve that runs by itself.
+- **Daily schedule** switches between Manual and Curve at local times you choose. A guarded 0 RPM point is available on [compatible Macs](docs/how-it-works.md#scheduling-and-fan-stops).
 - **CPU, memory and network:** optional menu bar modules with a live chart and a detail panel.
 - **Your style:** spacing, chart length and colors for each module, with a live preview.
 - **Verified control:** MacGauge reads back each change and warns you when macOS takes the fans back.
